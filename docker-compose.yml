@@ -1,0 +1,34 @@
+# Only the services the app needs to run. During development the API and the worker run directly on the host.
+services:
+  # Documents, chunks, vectors (pgvector) and the ingestion queue. Published on localhost only.
+  postgres:
+    image: pgvector/pgvector:1.0.0-pg18
+    container_name: docnalyze-rag-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    environment:
+      POSTGRES_PASSWORD: "${DB_SUPERUSER_PASSWORD:?Set DB_SUPERUSER_PASSWORD in .env}"
+      DB_NAME: "${DB_NAME:?Set DB_NAME in .env}"
+      DB_OWNER_PASSWORD: "${DB_OWNER_PASSWORD:?Set DB_OWNER_PASSWORD in .env}"
+      DB_APP_PASSWORD: "${DB_APP_PASSWORD:?Set DB_APP_PASSWORD in .env}"
+    volumes:
+      - postgres-18-data:/var/lib/postgresql
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    # Over TCP, because the temporary server that runs the init script only listens on the Unix socket.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d \"$$DB_NAME\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  postgres-18-data:
+
+# Fixed subnet outside 172.16.0.0/12, next to docnalyze-api's (10.250.0.0/24), so Docker never overlaps the
+# Hyper-V Default Switch network.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.250.1.0/24

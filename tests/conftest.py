@@ -1,37 +1,51 @@
-"""The tests use a real Postgres, in the `_testing` database (`docker compose up -d`)."""
+"""The tests use a real Postgres, in a `_test` database (`docker compose up -d postgres`). Cloudinary and Cloudflare are
+faked: no test leaves this machine."""
 
 from collections.abc import Iterator
-from pathlib import Path
 
+import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
-from psycopg import Connection
+from psycopg import Connection, sql
 
 from app.config import Settings
-from app.db import create_pool
+from app.store import apply_schema
 
 
 @pytest.fixture(scope="session")
 def settings() -> Settings:
-    settings = Settings()
+    real = Settings()
+    name = f"{real.db_name}_test"
+    with connect(real, real.db_name) as connection:
+        connection.autocommit = True
+        connection.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
 
-    return settings.model_copy(update={"db_name": f"{settings.db_name}_testing"})
-
-
-@pytest.fixture(scope="session")
-def migrated_database(settings: Settings) -> None:
-    """Undo every migration and run them again, so both directions are tested."""
-    config = Config(Path(__file__).parent.parent / "alembic.ini")
-    config.attributes["db_name"] = settings.db_name
-    command.upgrade(config, "head")
-    command.downgrade(config, "base")
-    command.upgrade(config, "head")
+    return Settings(
+        _env_file=None,
+        db_host=real.db_host,
+        db_port=real.db_port,
+        db_name=name,
+        db_password=real.db_password,
+        api_token="t" * 32,
+        cloudflare_account_id="account",
+        cloudflare_workers_ai_api_key="key",
+    )
 
 
 @pytest.fixture
-def connection(settings: Settings, migrated_database: None) -> Iterator[Connection]:
-    """A connection as the app's user. What a test writes is undone, as long as it does not commit."""
-    with create_pool(settings) as pool, pool.connection() as connection:
+def connection(settings: Settings) -> Iterator[Connection]:
+    with connect(settings, settings.db_name) as connection:
+        connection.autocommit = True
+        apply_schema(connection)
+        connection.execute("TRUNCATE chunks")
         yield connection
-        connection.rollback()
+
+
+def connect(settings: Settings, name: str) -> Connection:
+    return psycopg.connect(
+        host=settings.db_host,
+        port=settings.db_port,
+        dbname=name,
+        user="docnalyze_rag",
+        password=settings.db_password.get_secret_value(),
+    )

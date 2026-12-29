@@ -1,34 +1,79 @@
-# Only the services the app needs to run. During development the API and the worker run directly on the host.
+# Start docnalyze-api's containers first: these join their network, where the API reaches `rag` as
+# http://docnalyze-rag:8100, and where its `redis-queue` keeps the queue.
+x-rag: &rag
+  build: .
+  image: docnalyze-rag
+  restart: unless-stopped
+  init: true
+  environment:
+    DB_HOST: postgres
+    DB_PORT: 5432
+    DB_NAME: "${DB_NAME}"
+    DB_PASSWORD: "${DB_PASSWORD}"
+    # Database 1: Laravel's own jobs are in 0.
+    REDIS_URL: redis://redis-queue:6379/1
+    API_URL: http://docnalyze-api:8000/api
+    API_TOKEN: "${API_TOKEN:?Set API_TOKEN in .env}"
+    CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID in .env}"
+    CLOUDFLARE_WORKERS_AI_API_KEY: "${CLOUDFLARE_WORKERS_AI_API_KEY:?Set CLOUDFLARE_WORKERS_AI_API_KEY in .env}"
+  networks: [default, docnalyze-api]
+
 services:
-  # Documents, chunks, vectors (pgvector) and the ingestion queue. Published on localhost only.
   postgres:
     image: pgvector/pgvector:1.0.0-pg18
     container_name: docnalyze-rag-postgres
     restart: unless-stopped
+    # Localhost only, for the tests and for running the service outside Docker.
     ports:
       - "127.0.0.1:${DB_PORT:-5432}:5432"
     environment:
-      POSTGRES_PASSWORD: "${DB_SUPERUSER_PASSWORD:?Set DB_SUPERUSER_PASSWORD in .env}"
-      DB_NAME: "${DB_NAME:?Set DB_NAME in .env}"
-      DB_OWNER_PASSWORD: "${DB_OWNER_PASSWORD:?Set DB_OWNER_PASSWORD in .env}"
-      DB_APP_PASSWORD: "${DB_APP_PASSWORD:?Set DB_APP_PASSWORD in .env}"
+      POSTGRES_USER: docnalyze_rag
+      POSTGRES_DB: "${DB_NAME:?Set DB_NAME in .env}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD:?Set DB_PASSWORD in .env}"
     volumes:
-      - postgres-18-data:/var/lib/postgresql
-      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
-    # Over TCP, because the temporary server that runs the init script only listens on the Unix socket.
+      - chunks-data:/var/lib/postgresql
+    # Over TCP, because the temporary server that runs on the first start only listens on the Unix socket.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d \"$$DB_NAME\""]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U docnalyze_rag -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 20
 
-volumes:
-  postgres-18-data:
+  rag:
+    <<: *rag
+    container_name: docnalyze-rag
+    ports:
+      - "127.0.0.1:${FORWARD_RAG_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
 
-# Fixed subnet outside 172.16.0.0/12, next to docnalyze-api's (10.250.0.0/24), so Docker never overlaps the
-# Hyper-V Default Switch network.
+  # Reads the PDFs, one at a time: never run more than one of these.
+  rag-worker:
+    <<: *rag
+    container_name: docnalyze-rag-worker
+    command: [".venv/bin/python", "-m", "app.worker"]
+    mem_limit: 3g
+    # `rag` creates the tables.
+    depends_on:
+      rag:
+        condition: service_healthy
+
+volumes:
+  chunks-data:
+
 networks:
+  # Fixed subnet outside 172.16.0.0/12, next to docnalyze-api's (10.250.0.0/24), so Docker never overlaps the
+  # Hyper-V Default Switch network.
   default:
     ipam:
       config:
         - subnet: 10.250.1.0/24
+  docnalyze-api:
+    name: docnalyze-api_default
+    external: true

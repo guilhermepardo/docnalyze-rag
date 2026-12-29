@@ -120,17 +120,6 @@ def test_running_out_of_time_is_worth_another_try(tmp_path: Path) -> None:
         blocks_of(tmp_path, pdf("a"), seconds=0.01)
 
 
-def test_waiting_for_another_pdf_goes_back_to_the_queue(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(extract, "MAX_WAIT_SECONDS", 0.01)
-
-    with extract.turn_to_read(), pytest.raises(Unavailable) as error, extract.turn_to_read():
-        pass
-
-    assert error.value.retry_after == extract.RETRY_AFTER_SECONDS
-    with extract.turn_to_read():  # Free again.
-        pass
-
-
 def test_text_is_cleaned_for_postgres_and_reading() -> None:
     assert extract.clean("  hyphen \x00 a\t b \r\n\n\n\nc\ud800 ") == "hyphen a b\n\nc"
 

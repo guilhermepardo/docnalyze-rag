@@ -1,5 +1,23 @@
-# Start docnalyze-api's containers first: the service joins their network, where the API reaches it as
-# http://docnalyze-rag:8100.
+# Start docnalyze-api's containers first: these join their network, where the API reaches `rag` as
+# http://docnalyze-rag:8100, and where its `redis-queue` keeps the queue.
+x-rag: &rag
+  build: .
+  image: docnalyze-rag
+  restart: unless-stopped
+  init: true
+  environment:
+    DB_HOST: postgres
+    DB_PORT: 5432
+    DB_NAME: "${DB_NAME}"
+    DB_PASSWORD: "${DB_PASSWORD}"
+    # Database 1: Laravel's own jobs are in 0.
+    REDIS_URL: redis://redis-queue:6379/1
+    API_URL: http://docnalyze-api:8000/api
+    API_TOKEN: "${API_TOKEN:?Set API_TOKEN in .env}"
+    CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID in .env}"
+    CLOUDFLARE_WORKERS_AI_API_KEY: "${CLOUDFLARE_WORKERS_AI_API_KEY:?Set CLOUDFLARE_WORKERS_AI_API_KEY in .env}"
+  networks: [default, docnalyze-api]
+
 services:
   postgres:
     image: pgvector/pgvector:1.0.0-pg18
@@ -22,23 +40,10 @@ services:
       retries: 20
 
   rag:
-    build: .
-    image: docnalyze-rag
+    <<: *rag
     container_name: docnalyze-rag
-    restart: unless-stopped
-    init: true
-    environment:
-      DB_HOST: postgres
-      DB_PORT: 5432
-      DB_NAME: "${DB_NAME}"
-      DB_PASSWORD: "${DB_PASSWORD}"
-      API_TOKEN: "${API_TOKEN:?Set API_TOKEN in .env}"
-      CLOUDFLARE_ACCOUNT_ID: "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID in .env}"
-      CLOUDFLARE_WORKERS_AI_API_KEY: "${CLOUDFLARE_WORKERS_AI_API_KEY:?Set CLOUDFLARE_WORKERS_AI_API_KEY in .env}"
     ports:
       - "127.0.0.1:${FORWARD_RAG_PORT:-8100}:8100"
-    networks: [default, docnalyze-api]
-    mem_limit: 3g
     healthcheck:
       test: ["CMD", ".venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=4)"]
       interval: 10s
@@ -46,6 +51,17 @@ services:
       retries: 10
     depends_on:
       postgres:
+        condition: service_healthy
+
+  # Reads the PDFs, one at a time: never run more than one of these.
+  rag-worker:
+    <<: *rag
+    container_name: docnalyze-rag-worker
+    command: [".venv/bin/python", "-m", "app.worker"]
+    mem_limit: 3g
+    # `rag` creates the tables.
+    depends_on:
+      rag:
         condition: service_healthy
 
 volumes:

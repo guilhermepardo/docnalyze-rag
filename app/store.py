@@ -1,35 +1,44 @@
 """Step 5: the chunks in Postgres."""
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import numpy as np
+import psycopg
 from psycopg import Connection
 from psycopg_pool import ConnectionPool
 
 from app.chunk import Chunk
 from app.config import Settings
-from app.deadline import Deadline
-from app.errors import Outdated
 
 
 def create_pool(settings: Settings) -> ConnectionPool:
     """A closed pool: open it with `with pool:`."""
     return ConnectionPool(
-        kwargs={
-            "host": settings.db_host,
-            "port": settings.db_port,
-            "dbname": settings.db_name,
-            "user": "docnalyze_rag",
-            "password": settings.db_password.get_secret_value(),
-            "connect_timeout": 5,
-        },
+        kwargs=_address(settings),
         min_size=1,
         max_size=5,
         timeout=10,
         check=ConnectionPool.check_connection,
         open=False,
     )
+
+
+def connect(settings: Settings) -> Connection:
+    return psycopg.connect(**_address(settings))
+
+
+def _address(settings: Settings) -> dict[str, Any]:
+    return {
+        "host": settings.db_host,
+        "port": settings.db_port,
+        "dbname": settings.db_name,
+        "user": "docnalyze_rag",
+        "password": settings.db_password.get_secret_value(),
+        "connect_timeout": 5,
+    }
 
 
 def apply_schema(connection: Connection) -> None:
@@ -39,38 +48,35 @@ def apply_schema(connection: Connection) -> None:
 def replace_chunks(
     connection: Connection,
     file_id: UUID,
-    version: int,
     chunks: list[Chunk],
     vectors: np.ndarray,
-    deadline: Deadline,
-) -> None:
-    """Replace the file's chunks in one transaction: a search finds the old ones until it commits, never a mix."""
+    still_exists: Callable[[], bool],
+) -> bool:
+    """Replace the file's chunks in one transaction: a search finds the old ones until it commits, never a mix.
+
+    False, and nothing changes, when the file does not exist any more. That is asked under the file's lock, so a
+    deletion either came before, and is seen, or waits and deletes these chunks too.
+    """
     rows = [
-        (
-            file_id,
-            position,
-            version,
-            chunk.start_page,
-            chunk.end_page,
-            chunk.headings,
-            chunk.text,
-            str(vector.tolist()),
-        )
+        (file_id, position, chunk.start_page, chunk.end_page, chunk.headings, chunk.text, str(vector.tolist()))
         for position, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True))
     ]
     with connection.transaction(), connection.cursor() as cursor:
         _lock(connection, file_id)
-        newest = cursor.execute("SELECT max(version) FROM chunks WHERE file_id = %s", [file_id]).fetchone()[0]
-        if newest is not None and newest > version:
-            raise Outdated("A newer version of the file is already indexed.")
+        if not still_exists():
+            return False
         cursor.execute("DELETE FROM chunks WHERE file_id = %s", [file_id])
         cursor.executemany(
-            "INSERT INTO chunks (file_id, position, version, start_page, end_page, headings, text, embedding)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO chunks (file_id, position, start_page, end_page, headings, text, embedding)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
             rows,
         )
-        # Too late means docnalyze-api may have given up on this attempt, and even deleted the file since.
-        deadline.remaining()
+
+    return True
+
+
+def indexed_files(connection: Connection) -> list[UUID]:
+    return [file_id for (file_id,) in connection.execute("SELECT DISTINCT file_id FROM chunks")]
 
 
 def delete_chunks(connection: Connection, file_id: UUID) -> None:

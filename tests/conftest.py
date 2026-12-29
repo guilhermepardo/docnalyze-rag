@@ -1,14 +1,19 @@
-"""The tests use a real Postgres, in a `_test` database (`docker compose up -d postgres`). Cloudinary and Cloudflare are
-faked: no test leaves this machine."""
+"""The tests use a real Postgres, in a `_test` database (`docker compose up -d postgres`), and docnalyze-api's real
+`redis-queue`, in a database of their own. docnalyze-api, Cloudinary and Cloudflare are faked: no test leaves this
+machine."""
 
 from collections.abc import Iterator
 
 import psycopg
 import pytest
 from psycopg import Connection, sql
+from redis import Redis
 
 from app.config import Settings
 from app.store import apply_schema
+
+# Emptied by every test that uses it.
+TEST_REDIS_DATABASE = 15
 
 
 @pytest.fixture(scope="session")
@@ -26,6 +31,8 @@ def settings() -> Settings:
         db_port=real.db_port,
         db_name=name,
         db_password=real.db_password,
+        redis_url=real.redis_url.rsplit("/", 1)[0] + f"/{TEST_REDIS_DATABASE}",
+        api_url="http://api.test/api",
         api_token="t" * 32,
         cloudflare_account_id="account",
         cloudflare_workers_ai_api_key="key",
@@ -39,6 +46,14 @@ def connection(settings: Settings) -> Iterator[Connection]:
         apply_schema(connection)
         connection.execute("TRUNCATE chunks")
         yield connection
+
+
+@pytest.fixture
+def redis(settings: Settings) -> Iterator[Redis]:
+    with Redis.from_url(settings.redis_url) as redis:
+        redis.flushdb()
+        yield redis
+        redis.flushdb()
 
 
 def connect(settings: Settings, name: str) -> Connection:

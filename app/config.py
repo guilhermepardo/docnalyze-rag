@@ -12,11 +12,14 @@ class Settings(BaseSettings):
     db_name: str
     db_password: SecretStr = Field(min_length=1)
 
+    # docnalyze-api's `redis-queue`. Laravel uses database 0.
+    redis_url: str = "redis://127.0.0.1:6380/1"
+    api_url: str = "http://127.0.0.1:8000/api"
+    # Shared by both services, and used in both directions.
     api_token: SecretStr = Field(min_length=32)
 
     cloudflare_account_id: str = Field(min_length=1)
     cloudflare_workers_ai_api_key: SecretStr = Field(min_length=1)
 
-    # docnalyze-api waits longer than this (IngestFile::REQUEST_TIMEOUT_SECONDS), so it never retries a file while an
-    # earlier attempt can still save it.
+    # Shorter than the job's own limit (INGEST_TIMEOUT_SECONDS in app/jobs.py).
     ingest_deadline_seconds: int = 540

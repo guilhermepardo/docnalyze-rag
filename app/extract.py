@@ -10,23 +10,21 @@ import re
 import signal
 import subprocess
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager, redirect_stdout
+from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from threading import Lock
 from typing import Any, Literal
 
 from app.deadline import Deadline
 from app.errors import Rejected, Unavailable
 
-logger = logging.getLogger("uvicorn.error")
+logger = logging.getLogger("rag")
 
 ROOT = Path(__file__).parent.parent
 # Downloaded beforehand (see the README), never while the service runs.
 MODELS = ROOT / "models"
 
-# Leaves time in INGEST_DEADLINE_SECONDS to wait, download the file and embed its chunks.
+# Leaves time in INGEST_DEADLINE_SECONDS to download the file and embed its chunks.
 MAX_SECONDS = 420
 # How the program ends when the file is at fault. Any other error is about this service, such as missing models.
 UNREADABLE = 2
@@ -37,12 +35,6 @@ MAX_HEADING_CHARS = 200
 CHECKBOXES = {"checkbox_selected": "[x]", "checkbox_unselected": "[ ]"}
 
 CHINESE_JAPANESE = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60"
-
-# One PDF at a time: Docling already uses every core, and about 2 GB of memory.
-_one_at_a_time = Lock()
-# Most PDFs take less than this. After it, the file goes back to docnalyze-api's queue instead of using up its time.
-MAX_WAIT_SECONDS = 20
-RETRY_AFTER_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -55,17 +47,6 @@ class Block:
     end_page: int
     # Of a heading: 1 is the highest.
     level: int = 0
-
-
-@contextmanager
-def turn_to_read() -> Iterator[None]:
-    """Hold this while downloading and reading a PDF. A `retry_after` is not counted as an error by docnalyze-api."""
-    if not _one_at_a_time.acquire(timeout=MAX_WAIT_SECONDS):
-        raise Unavailable("Another PDF is being read.", retry_after=RETRY_AFTER_SECONDS)
-    try:
-        yield
-    finally:
-        _one_at_a_time.release()
 
 
 def extract_blocks(path: Path, deadline: Deadline) -> list[Block]:

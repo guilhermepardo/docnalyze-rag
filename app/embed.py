@@ -8,7 +8,7 @@ import numpy as np
 
 from app.config import Settings
 from app.deadline import Deadline
-from app.errors import Rejected, Unavailable
+from app.errors import QuotaUsedUp, Rejected, Unavailable
 
 # Changing the model means indexing every file again.
 MODEL = "@cf/baai/bge-m3"
@@ -78,7 +78,7 @@ def _error(response: httpx.Response) -> Exception:
         codes = []
 
     if QUOTA_EXHAUSTED_CODE in codes:
-        return Unavailable("The daily Workers AI allocation is used up.", retry_after=_seconds_until_quota_reset())
+        return QuotaUsedUp(_seconds_until_quota_reset())
 
     message = f"Workers AI refused the request (HTTP {response.status_code}, codes {codes})."
     # Any other refusal, such as a wrong token, is about this service and not about the file.

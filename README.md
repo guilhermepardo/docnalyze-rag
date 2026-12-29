@@ -2,25 +2,36 @@
 
 Turns Docnalyze's PDFs into searchable chunks with vectors. Only docnalyze-api calls it.
 
-An upload queues a job in docnalyze-api, which calls `POST /ingest` and waits for the answer:
+docnalyze-api sends the ID of each upload to `POST /ingest`, which only adds it to a queue. A worker
+(`app/worker.py`) takes one file at a time:
 
-1. `download.py`: the PDF, from a short-lived Cloudinary link.
-2. `extract.py`: headings, paragraphs, lists and tables, in reading order, with [Docling](https://docling-project.github.io/docling/)
-   in a separate process, one PDF at a time. Forms keep what was typed and ticked. No OCR: a scanned PDF has no text.
-3. `chunk.py`: chunks of up to 1,600 characters that never mix two sections. A long table is cut between rows, and
+1. `api.py`: a short-lived Cloudinary link, asked from docnalyze-api.
+2. `download.py`: the PDF.
+3. `extract.py`: headings, paragraphs, lists and tables, in reading order, with [Docling](https://docling-project.github.io/docling/)
+   in a separate process. Forms keep what was typed and ticked. No OCR: a scanned PDF has no text.
+4. `chunk.py`: chunks of up to 1,600 characters that never mix two sections. A long table is cut between rows, and
    every piece repeats its header.
-4. `embed.py`: one vector per chunk, headings included, from Cloudflare Workers AI (`@cf/baai/bge-m3`).
-5. `store.py`: replaces the file's chunks in Postgres, in one transaction. Next to the vector, the `words` column is for
+5. `embed.py`: one vector per chunk, headings included, from Cloudflare Workers AI (`@cf/baai/bge-m3`).
+6. `store.py`: replaces the file's chunks in Postgres, in one transaction. Next to the vector, the `words` column is for
    searching exact words.
+7. `api.py`: reports `indexed`, `no_text` or `failed` to docnalyze-api.
 
-There is no queue here: retries, delays and each file's status are kept in docnalyze-api (`App\Jobs\IngestFile`).
+## The queue
 
-| Answer | Meaning | What docnalyze-api does |
-|---|---|---|
-| 200 | `indexed` or `no_text` | Saves the status |
-| 409 | A newer version is already indexed | Nothing |
-| 422 with `message` | The file, or some of its pages, cannot be read | Marks it failed |
-| 503 | Something is down; `Retry-After` when another PDF is being read or the daily quota is used up | Tries again |
+It is kept by [RQ](https://python-rq.org) in docnalyze-api's `redis-queue`, and defined in `app/jobs.py`.
+
+| What happens | What the worker does |
+|---|---|
+| The file cannot be read | Reports `failed`, with the reason |
+| A temporary error, or the worker crashes | Tries again after 30 s, 2 min, 10 min, 30 min, then every 2 h. Reports `failed` after 10 attempts (about 11 h) |
+| Workers AI's daily quota is used up | Drops the file, and every other until the quota resets |
+| docnalyze-api does not give the link | Drops the file |
+| docnalyze-api does not take the report | Repeats only the report, every 5 minutes for a day |
+| The file was deleted | Drops it, and saves nothing |
+
+A dropped file is still `pending` in docnalyze-api, whose `files:sync` sends it again every 5 minutes. Sending a file
+that is already waiting changes nothing. `GET /files` lists the files that have chunks, for `files:sync` to delete the
+ones that no longer exist.
 
 ## Run it
 
@@ -47,7 +58,7 @@ uv run docling-tools models download --output-dir models layout tableformer form
 Then:
 
 ```bash
-docker compose up -d postgres
+docker compose up -d postgres  # And docnalyze-api's redis-queue.
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```

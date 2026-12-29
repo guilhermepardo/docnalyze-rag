@@ -7,14 +7,15 @@ CREATE TABLE IF NOT EXISTS chunks (
     file_id uuid NOT NULL,
     -- Order in the file, starting at 0.
     position integer NOT NULL,
-    -- The file's version in docnalyze-api, which grows when it is uploaded again.
-    version bigint NOT NULL,
     start_page integer NOT NULL,
     end_page integer NOT NULL,
     text text NOT NULL,
     embedding vector(1024) NOT NULL,
     PRIMARY KEY (file_id, position)
 );
+
+-- A file is uploaded once and never replaced, so it has no versions.
+ALTER TABLE chunks DROP COLUMN IF EXISTS version;
 
 -- The headings the passage is under, such as "Contract > Payment > Fines". Empty before the first heading.
 ALTER TABLE chunks ADD COLUMN IF NOT EXISTS headings text NOT NULL DEFAULT '';

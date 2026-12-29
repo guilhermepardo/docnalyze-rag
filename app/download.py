@@ -1,4 +1,4 @@
-"""Step 1: download the PDF from Cloudinary, through the short-lived link docnalyze-api sends."""
+"""Step 1: download the PDF from Cloudinary, through docnalyze-api's short-lived link."""
 
 from pathlib import Path
 from urllib.parse import urlsplit

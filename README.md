@@ -6,7 +6,7 @@ An upload queues a job in docnalyze-api, which calls `POST /ingest` and waits fo
 
 1. `download.py`: the PDF, from a short-lived Cloudinary link.
 2. `extract.py`: headings, paragraphs, lists and tables, in reading order, with [Docling](https://docling-project.github.io/docling/)
-   in a separate process, one PDF at a time. No OCR: a scanned PDF has no text.
+   in a separate process, one PDF at a time. Forms keep what was typed and ticked. No OCR: a scanned PDF has no text.
 3. `chunk.py`: chunks of up to 1,600 characters that never mix two sections. A long table is cut between rows, and
    every piece repeats its header.
 4. `embed.py`: one vector per chunk, headings included, from Cloudflare Workers AI (`@cf/baai/bge-m3`).
@@ -19,8 +19,8 @@ There is no queue here: retries, delays and each file's status are kept in docna
 |---|---|---|
 | 200 | `indexed` or `no_text` | Saves the status |
 | 409 | A newer version is already indexed | Nothing |
-| 422 with `message` | The file cannot be indexed | Marks it failed |
-| 503 | Something is down; `Retry-After` when the daily quota is used up | Tries again |
+| 422 with `message` | The file, or some of its pages, cannot be read | Marks it failed |
+| 503 | Something is down; `Retry-After` when another PDF is being read or the daily quota is used up | Tries again |
 
 ## Run it
 
@@ -41,7 +41,7 @@ Docling needs up to 2.5 GB of memory and 1 to 2.5 seconds per page on 4 cores. R
 The first time, download Docling's models (the Docker image downloads its own):
 
 ```bash
-uv run docling-tools models download --output-dir models layout tableformer
+uv run docling-tools models download --output-dir models layout tableformer form_field_classifier
 ```
 
 Then:

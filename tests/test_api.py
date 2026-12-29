@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import Connection
 
-from app import download, embed, main
+from app import download, embed, extract, main
 from app.config import Settings
 from app.deadline import Deadline
 from app.extract import Block, extract_blocks
@@ -222,3 +222,27 @@ def test_health_needs_no_token_and_docs_are_not_published(api: TestClient) -> No
 
     assert api.get("/health").json() == {"status": "ok"}
     assert [api.get(path).status_code for path in ("/docs", "/redoc", "/openapi.json")] == [404, 404, 404]
+
+
+def test_a_file_that_waits_for_another_is_not_downloaded_and_tried_again_soon(
+    api: TestClient, services: Services, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(extract, "MAX_WAIT_SECONDS", 0.01)
+
+    with extract.turn_to_read():
+        response = ingest(api)
+
+    assert (response.status_code, response.headers["Retry-After"]) == (503, "30")
+    assert services.requests == []
+    assert ingest(api).status_code == 200
+
+
+def test_failures_are_logged_with_the_file(
+    api: TestClient, services: Services, caplog: pytest.LogCaptureFixture
+) -> None:
+    services.file = httpx.Response(500)
+    file_id = str(uuid4())
+
+    ingest(api, file_id=file_id)
+
+    assert file_id in caplog.text

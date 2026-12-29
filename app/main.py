@@ -26,7 +26,7 @@ from app.deadline import Deadline
 from app.download import download
 from app.embed import embed
 from app.errors import Outdated, Rejected, Unavailable
-from app.extract import extract_blocks
+from app.extract import extract_blocks, turn_to_read
 from app.store import apply_schema, create_pool, delete_chunks, replace_chunks
 
 logger = logging.getLogger("uvicorn.error")
@@ -76,7 +76,6 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
 
     @app.exception_handler(Unavailable)
     def unavailable(request: Request, error: Unavailable) -> JSONResponse:
-        logger.warning("%s", error)
         headers = {"Retry-After": str(error.retry_after)} if error.retry_after else None
         return JSONResponse({"message": str(error)}, status_code=503, headers=headers)
 
@@ -94,8 +93,15 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
 
     @app.post("/ingest", dependencies=[Depends(authenticate)])
     def ingest(request: IngestRequest) -> IngestResponse:
+        try:
+            return _ingest(request)
+        except (Rejected, Unavailable) as error:
+            logger.warning("Could not ingest %s: %s", request.file_id, error)
+            raise
+
+    def _ingest(request: IngestRequest) -> IngestResponse:
         deadline = Deadline(settings.ingest_deadline_seconds)
-        with tempfile.TemporaryDirectory() as directory:
+        with turn_to_read(), tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "file.pdf"
             download(http, request.url, path, deadline)
             blocks = extract_blocks(path, deadline)

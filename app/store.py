@@ -46,7 +46,16 @@ def replace_chunks(
 ) -> None:
     """Replace the file's chunks in one transaction: a search finds the old ones until it commits, never a mix."""
     rows = [
-        (file_id, position, version, chunk.start_page, chunk.end_page, chunk.text, str(vector.tolist()))
+        (
+            file_id,
+            position,
+            version,
+            chunk.start_page,
+            chunk.end_page,
+            chunk.headings,
+            chunk.text,
+            str(vector.tolist()),
+        )
         for position, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True))
     ]
     with connection.transaction(), connection.cursor() as cursor:
@@ -56,8 +65,8 @@ def replace_chunks(
             raise Outdated("A newer version of the file is already indexed.")
         cursor.execute("DELETE FROM chunks WHERE file_id = %s", [file_id])
         cursor.executemany(
-            "INSERT INTO chunks (file_id, position, version, start_page, end_page, text, embedding)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO chunks (file_id, position, version, start_page, end_page, headings, text, embedding)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
             rows,
         )
         # Too late means docnalyze-api may have given up on this attempt, and even deleted the file since.

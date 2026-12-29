@@ -9,11 +9,12 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import Connection
 
-from app import download, embed
+from app import download, embed, main
 from app.config import Settings
 from app.deadline import Deadline
+from app.extract import Block, extract_blocks
 from app.main import create_app
-from tests.pdfs import pdf
+from tests.pdfs import lease
 
 URL = "https://api.cloudinary.com/v1_1/cloud/image/download?signature=secret"
 
@@ -22,7 +23,7 @@ class Services:
     """Cloudinary and Workers AI."""
 
     def __init__(self) -> None:
-        self.file = httpx.Response(200, content=pdf("Some text."))
+        self.file = httpx.Response(200, content=b"%PDF-1.7 faked")
         self.workers_ai: httpx.Response | None = None  # None: one vector per text.
         self.batches: list[int] = []
         self.requests: list[httpx.Request] = []
@@ -44,7 +45,16 @@ def services() -> Services:
 
 
 @pytest.fixture
-def api(settings: Settings, services: Services, connection: Connection) -> Iterator[TestClient]:
+def blocks(monkeypatch: pytest.MonkeyPatch) -> list[Block]:
+    """What Docling reads, faked because it takes seconds: only the tests that say so run it."""
+    blocks = [Block("text", "Some text.", 1, 1)]
+    monkeypatch.setattr(main, "extract_blocks", lambda path, deadline: blocks)
+
+    return blocks
+
+
+@pytest.fixture
+def api(settings: Settings, services: Services, connection: Connection, blocks: list[Block]) -> Iterator[TestClient]:
     app = create_app(settings, httpx.Client(transport=httpx.MockTransport(services)))
     with TestClient(app, headers={"Authorization": "Bearer " + "t" * 32}) as client:
         yield client
@@ -54,31 +64,41 @@ def ingest(api: TestClient, **overrides):
     return api.post("/ingest", json={"file_id": str(uuid4()), "version": 1, "url": URL, **overrides})
 
 
-def test_a_pdf_becomes_chunks_with_vectors(api: TestClient, services: Services, connection: Connection) -> None:
-    services.file = httpx.Response(200, content=pdf("First page.", "Second page."))
+def test_a_file_becomes_chunks_with_vectors(
+    api: TestClient, services: Services, connection: Connection, blocks: list[Block]
+) -> None:
+    blocks[:] = [Block("heading", "Rent", 1, 1, 1), Block("text", "Paid monthly.", 1, 2)]
     file_id = uuid4()
 
     response = ingest(api, file_id=str(file_id), version=7)
 
     assert (response.status_code, response.json()) == (200, {"status": "indexed", "chunks": 1})
     rows = connection.execute(
-        "SELECT file_id, position, version, start_page, end_page, text, vector_dims(embedding) FROM chunks"
+        "SELECT file_id, position, version, start_page, end_page, headings, text, vector_dims(embedding) FROM chunks"
     ).fetchall()
-    assert rows == [(file_id, 0, 7, 1, 2, "First page.\nSecond page.", 1024)]
+    assert rows == [(file_id, 0, 7, 1, 2, "Rent", "Paid monthly.", 1024)]
+    assert json.loads(services.requests[1].content) == {"text": ["Rent\n\nPaid monthly."]}
     assert services.requests[1].headers["Authorization"] == "Bearer key"
     assert services.requests[1].url.path == "/client/v4/accounts/account/ai/run/@cf/baai/bge-m3"
 
 
-def test_long_documents_are_embedded_in_batches(api: TestClient, services: Services) -> None:
-    page = "\n".join(["A line with some words in it."] * 50)
-    services.file = httpx.Response(200, content=pdf(*[page] * 40))
+def test_the_whole_pipeline_with_docling(
+    api: TestClient, services: Services, connection: Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main, "extract_blocks", extract_blocks)
+    services.file = httpx.Response(200, content=lease())
 
-    chunks = ingest(api).json()["chunks"]
+    assert ingest(api).json()["status"] == "indexed"
+    headings = connection.execute("SELECT headings FROM chunks WHERE text LIKE '%| Month |%'").fetchall()
+    assert headings == [("2 Payments",)]
 
-    # The sentences first, then the chunks.
-    assert chunks > 30
-    assert sum(services.batches) > 2 * chunks
-    assert max(services.batches) == embed.BATCH_SIZE
+
+def test_long_documents_are_embedded_in_batches(api: TestClient, services: Services, blocks: list[Block]) -> None:
+    blocks[:] = [Block("text", "x" * 1000, 1, 1)] * 250
+
+    assert ingest(api).json()["chunks"] == 250
+    assert sum(services.batches) == 250
+    assert max(services.batches) <= embed.BATCH_SIZE
 
 
 def test_a_batch_is_limited_in_characters_and_vectors_keep_their_order(settings: Settings) -> None:
@@ -98,11 +118,11 @@ def test_a_batch_is_limited_in_characters_and_vectors_keep_their_order(settings:
 
 
 def test_a_pdf_without_text_has_nothing_to_index_and_drops_older_chunks(
-    api: TestClient, services: Services, connection: Connection
+    api: TestClient, services: Services, connection: Connection, blocks: list[Block]
 ) -> None:
     file_id = str(uuid4())
     ingest(api, file_id=file_id)
-    services.file = httpx.Response(200, content=pdf(""))
+    blocks.clear()
 
     response = ingest(api, file_id=file_id, version=2)
 
@@ -116,15 +136,6 @@ def test_an_older_version_is_a_conflict(api: TestClient) -> None:
     ingest(api, file_id=file_id, version=2)
 
     assert ingest(api, file_id=file_id, version=1).status_code == 409
-
-
-def test_a_file_that_is_not_a_pdf_is_rejected(api: TestClient, services: Services) -> None:
-    services.file = httpx.Response(200, content=b"hello")
-
-    response = ingest(api)
-
-    assert response.status_code == 422
-    assert "could not be read" in response.json()["message"]
 
 
 @pytest.mark.parametrize(

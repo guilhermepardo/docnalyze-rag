@@ -5,11 +5,13 @@ Turns Docnalyze's PDFs into searchable chunks with vectors. Only docnalyze-api c
 An upload queues a job in docnalyze-api, which calls `POST /ingest` and waits for the answer:
 
 1. `download.py`: the PDF, from a short-lived Cloudinary link.
-2. `extract.py`: the text of each page, with pdfium in a separate process. No OCR.
-3. `chunk.py`: semantic chunks of 300 to 1,600 characters. Every sentence gets a vector, and chunks end between the
-   neighbouring sentences that are the least alike.
-4. `embed.py`: one vector per chunk (and per sentence, for step 3), from Cloudflare Workers AI (`@cf/baai/bge-m3`).
-5. `store.py`: replaces the file's chunks in Postgres, in one transaction.
+2. `extract.py`: headings, paragraphs, lists and tables, in reading order, with [Docling](https://docling-project.github.io/docling/)
+   in a separate process, one PDF at a time. No OCR: a scanned PDF has no text.
+3. `chunk.py`: chunks of up to 1,600 characters that never mix two sections. A long table is cut between rows, and
+   every piece repeats its header.
+4. `embed.py`: one vector per chunk, headings included, from Cloudflare Workers AI (`@cf/baai/bge-m3`).
+5. `store.py`: replaces the file's chunks in Postgres, in one transaction. Next to the vector, the `words` column is for
+   searching exact words.
 
 There is no queue here: retries, delays and each file's status are kept in docnalyze-api (`App\Jobs\IngestFile`).
 
@@ -31,7 +33,18 @@ docker compose up -d --build
 To index the files that already exist, in docnalyze-api: `docker compose exec app php artisan files:ingest`
 (`--all` also indexes again the ones already done, for example after changing the chunk size).
 
+Docling needs up to 2.5 GB of memory and 1 to 2.5 seconds per page on 4 cores. Reading a PDF may take 7 minutes
+(`MAX_SECONDS`), so one with more than about 200 to 350 pages can be marked failed.
+
 ## Test it
+
+The first time, download Docling's models (the Docker image downloads its own):
+
+```bash
+uv run docling-tools models download --output-dir models layout tableformer
+```
+
+Then:
 
 ```bash
 docker compose up -d postgres

@@ -13,7 +13,6 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 import httpx2 as httpx
-import numpy as np
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -21,13 +20,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg_pool import PoolTimeout
 from pydantic import BaseModel, Field
 
-from app.chunk import chunk_pages
+from app.chunk import chunk_blocks
 from app.config import Settings
 from app.deadline import Deadline
 from app.download import download
 from app.embed import embed
 from app.errors import Outdated, Rejected, Unavailable
-from app.extract import extract_pages
+from app.extract import extract_blocks
 from app.store import apply_schema, create_pool, delete_chunks, replace_chunks
 
 logger = logging.getLogger("uvicorn.error")
@@ -99,17 +98,13 @@ def create_app(settings: Settings | None = None, http: httpx.Client | None = Non
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "file.pdf"
             download(http, request.url, path, deadline)
-            pages = extract_pages(path, deadline)
+            blocks = extract_blocks(path, deadline)
 
-        def vectors_of(texts: list[str]) -> np.ndarray:
-            return embed(http, settings, texts, deadline)
-
-        chunks = chunk_pages(pages, vectors_of)
-        # The chunks' own vectors, made from the whole passage at once.
-        vectors = vectors_of([chunk.text for chunk in chunks])
+        chunks = chunk_blocks(blocks)
+        vectors = embed(http, settings, [chunk.text_with_headings for chunk in chunks], deadline)
         with pool.connection() as connection:
             replace_chunks(connection, request.file_id, request.version, chunks, vectors, deadline)
-        logger.info("Ingested %s: %d pages, %d chunks", request.file_id, len(pages), len(chunks))
+        logger.info("Ingested %s: %d blocks, %d chunks", request.file_id, len(blocks), len(chunks))
 
         return IngestResponse(status="indexed" if chunks else "no_text", chunks=len(chunks))
 

@@ -1,60 +1,119 @@
 import random
 import re
 
-import numpy as np
 import pytest
 
-from app.chunk import MAX_CHARS, MIN_CHARS, Chunk, _sentence_ends, chunk_pages
-
-SUBJECTS = ["rent", "coral", "oven"]
-
-
-def by_subject(texts: list[str]) -> np.ndarray:
-    """The same vector for texts that name the same subject, with a little noise."""
-    noise = np.random.default_rng(1)
-    return np.array([[float(subject in text) + 0.1 + noise.uniform(0, 0.05) for subject in SUBJECTS] for text in texts])
+from app.chunk import MAX_CHARS, Chunk, chunk_blocks
+from app.extract import Block
 
 
-def noise(texts: list[str]) -> np.ndarray:
-    return np.random.default_rng(1).normal(size=(len(texts), 8))
+def heading(text: str, level: int, page: int = 1) -> Block:
+    return Block("heading", text, page, page, level)
 
 
-def about(subject: str, sentences: int) -> str:
-    return " ".join(
-        f"Sentence number {number} says something about the {subject}, and it is long enough to stand alone."
-        for number in range(sentences)
+def text(text: str, page: int = 1) -> Block:
+    return Block("text", text, page, page)
+
+
+def test_nothing_gives_no_chunks() -> None:
+    assert chunk_blocks([]) == []
+
+
+def test_sections_are_never_mixed_and_know_their_headings() -> None:
+    chunks = chunk_blocks(
+        [
+            text("Before."),
+            heading("Contract", 1),
+            text("Between two parties."),
+            heading("Payment", 2, 2),
+            text("Monthly.", 2),
+            text("In euros.", 3),
+            heading("Fines", 3, 3),
+            text("Two percent.", 3),
+            heading("Term", 2, 4),
+            text("One year.", 4),
+        ]
     )
 
-
-def no_vectors(texts: list[str]) -> np.ndarray:
-    raise AssertionError("No vectors are needed.")
-
-
-def test_a_short_document_is_one_chunk_across_its_pages() -> None:
-    assert chunk_pages(["", "First.", "", "Second."], no_vectors) == [Chunk("First.\nSecond.", 2, 4)]
-
-
-def test_no_text_gives_no_chunks() -> None:
-    assert chunk_pages([], no_vectors) == chunk_pages(["", " \n"], no_vectors) == []
+    assert chunks == [
+        Chunk("Before.", "", 1, 1),
+        Chunk("Between two parties.", "Contract", 1, 1),
+        Chunk("Monthly.\n\nIn euros.", "Contract > Payment", 2, 3),
+        Chunk("Two percent.", "Contract > Payment > Fines", 3, 3),
+        Chunk("One year.", "Contract > Term", 4, 4),
+    ]
+    assert chunks[0].text_with_headings == "Before."
+    assert chunks[3].text_with_headings == "Contract > Payment > Fines\n\nTwo percent."
 
 
-def test_chunks_end_where_the_subject_changes() -> None:
-    texts = [about("rent", 6), about("coral", 9), about("oven", 5)]
+def test_headings_with_nothing_under_them_are_kept_as_text() -> None:
+    chunks = chunk_blocks(
+        [heading("ACME", 1), heading("Report", 1), heading("2026", 1), text("Text."), heading("End", 2)]
+    )
 
-    # The second subject starts in the middle of the first page.
-    chunks = chunk_pages([texts[0] + " " + texts[1], texts[2]], by_subject)
-
-    assert chunks == [Chunk(texts[0], 1, 1), Chunk(texts[1], 1, 1), Chunk(texts[2], 2, 2)]
+    assert chunks == [Chunk("Report", "ACME", 1, 1), Chunk("Text.\n\nEnd", "2026", 1, 1)]
 
 
-def test_a_subject_that_is_too_long_is_cut_between_sentences() -> None:
-    text = about("rent", 60)
+def test_list_items_are_joined_line_by_line() -> None:
+    items = [Block("list_item", "- one", 1, 1), Block("list_item", "- two", 1, 1)]
 
-    chunks = chunk_pages([text], lambda texts: np.ones((len(texts), 3)))
+    assert chunk_blocks([text("Items:"), *items])[0].text == "Items:\n\n- one\n- two"
+
+
+def test_paragraphs_are_kept_whole_when_they_fit() -> None:
+    paragraphs = [letter * 700 for letter in "abcde"]
+
+    chunks = chunk_blocks([text(paragraph) for paragraph in paragraphs])
+
+    assert [chunk.text for chunk in chunks] == [
+        "\n\n".join(paragraphs[:2]),
+        "\n\n".join(paragraphs[2:4]),
+        paragraphs[4],
+    ]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Nos termos do art. 5 da lei, o prazo é de 30 dias. ",
+        "合同双方应当在三十天内付款。",
+        "يجب على الطرفين الدفع خلال ثلاثين يوما؟ ",
+        "दोनों पक्षों को तीस दिनों में भुगतान करना होगा। ",
+    ],
+)
+def test_a_long_paragraph_is_cut_between_sentences_in_any_script(sentence: str) -> None:
+    chunks = chunk_blocks([text((sentence * 200).strip())])
 
     assert len(chunks) > 1
-    assert " ".join(chunk.text for chunk in chunks) == text
-    assert all(chunk.text.startswith("Sentence") and chunk.text.endswith(".") for chunk in chunks)
+    assert all(chunk.text.endswith(sentence.strip()) for chunk in chunks)
+    assert all(chunk.text.startswith(sentence[:10]) for chunk in chunks)
+
+
+def test_a_long_table_is_cut_between_rows_and_repeats_its_header() -> None:
+    header = "Table 1: Sales\n\n| City | Amount |\n| --- | --- |"
+    rows = [f"| City number {number} | {number * 100} |" for number in range(200)]
+
+    chunks = chunk_blocks([Block("table", "\n".join([header, *rows]), 1, 1)])
+
+    assert len(chunks) > 1
+    assert all(chunk.text.startswith(header + "\n") for chunk in chunks)
+    assert [row for chunk in chunks for row in chunk.text.removeprefix(header + "\n").splitlines()] == rows
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "| A | B |\n| --- | --- |\n| " + "word " * 1000 + "| b |",  # One huge row.
+        "| " + "A" * 3000 + " |\n| --- |\n| a |",  # A huge header.
+        "| " + "A" * 3000 + " |\n| --- |",  # Nothing else.
+    ],
+)
+def test_tables_that_cannot_be_cut_between_rows_still_fit_and_lose_nothing(table: str) -> None:
+    chunks = chunk_blocks([Block("table", table, 1, 1)])
+
+    assert max(len(chunk.text) for chunk in chunks) <= MAX_CHARS
+    joined = "".join(chunk.text for chunk in chunks)
+    assert all(joined.count(word) >= table.count(word) for word in ("word", "A" * 100))
 
 
 @pytest.mark.parametrize("seed", range(20))
@@ -62,32 +121,21 @@ def test_nothing_is_lost_and_sizes_are_kept_for_any_text(seed: int) -> None:
     rng = random.Random(seed)
     separators = [" ", ". ", ".\n", "\n", "\n\n", "。", ""]
     weights = [rng.random() ** 3 for _ in separators]
-    text = "".join(
-        "x" * rng.randint(1, 12) + rng.choices(separators, weights)[0] for _ in range(rng.randint(100, 5000))
-    ).strip()
 
-    chunks = chunk_pages([text], noise)
+    def words() -> str:
+        return "".join(
+            "x" * rng.randint(1, 12) + rng.choices(separators, weights)[0] for _ in range(rng.randint(1, 800))
+        ).strip()
 
-    assert re.sub(r"\s", "", "".join(chunk.text for chunk in chunks)) == re.sub(r"\s", "", text)
+    blocks = [heading(f"H{number}", rng.randint(1, 4)) if rng.random() < 0.3 else text(words()) for number in range(60)]
+
+    chunks = chunk_blocks(blocks)
+
+    def squeezed(parts: list[str]) -> str:
+        return re.sub(r"\s", "", "".join(parts))
+
     assert max(len(chunk.text) for chunk in chunks) <= MAX_CHARS
-    # A few characters less, for the spaces around a chunk.
-    assert len(chunks) == 1 or min(len(chunk.text) for chunk in chunks) >= MIN_CHARS - 5
-
-
-def test_text_without_any_break_is_still_cut() -> None:
-    chunks = chunk_pages(["x" * 5000], noise)
-
-    assert sum(len(chunk.text) for chunk in chunks) == 5000
-    assert max(len(chunk.text) for chunk in chunks) <= MAX_CHARS
-
-
-@pytest.mark.parametrize(
-    ("before", "after"),
-    [("nos termos do art.", "5 da lei"), ("nos termos do art.", "quinto"), ("deve observar:\n2.", "Pagamento")],
-)
-def test_abbreviations_and_list_numbers_do_not_end_a_sentence(before: str, after: str) -> None:
-    text = "x" * 40 + f" {before} {after}. " + "Outra frase. " * 20
-
-    first = text[: _sentence_ends(text)[0]].strip()
-
-    assert first.endswith(f"{after}.")
+    without_headings = re.sub(r"H\d+", "", squeezed([chunk.text for chunk in chunks]))
+    assert without_headings == squeezed([block.text for block in blocks if block.kind == "text"])
+    everything = " ".join(chunk.text_with_headings for chunk in chunks)
+    assert all(re.search(rf"{block.text}\b", everything) for block in blocks if block.kind == "heading")

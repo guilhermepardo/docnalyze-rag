@@ -1,4 +1,4 @@
-"""Steps 3 and 4: one vector per text, from Cloudflare Workers AI. The text leaves this server."""
+"""Step 4: one vector per text, from Cloudflare Workers AI. The text leaves this server."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -16,7 +16,7 @@ DIMENSIONS = 1024
 BATCH_SIZE = 100
 # Keeps a request under the model's 60,000 tokens even if every character is a token.
 BATCH_CHARS = 50_000
-# A long PDF has thousands of sentences: one request at a time could take longer than the deadline.
+# A long PDF has over a thousand chunks: one request at a time could take longer than the deadline.
 PARALLEL_REQUESTS = 4
 QUOTA_EXHAUSTED_CODE = 3036
 

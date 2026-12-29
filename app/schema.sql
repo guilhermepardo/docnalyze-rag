@@ -15,3 +15,12 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding vector(1024) NOT NULL,
     PRIMARY KEY (file_id, position)
 );
+
+-- The headings the passage is under, such as "Contract > Payment > Fines". Empty before the first heading.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS headings text NOT NULL DEFAULT '';
+
+-- For searching exact words, such as names and clause numbers. 'simple' has no rules of any language, so it works for
+-- all that put spaces between words. Chinese, Japanese and Thai do not: those rely on the vectors.
+ALTER TABLE chunks ADD COLUMN IF NOT EXISTS words tsvector NOT NULL
+    GENERATED ALWAYS AS (to_tsvector('simple', headings || ' ' || text)) STORED;
+CREATE INDEX IF NOT EXISTS chunks_words ON chunks USING gin (words);
